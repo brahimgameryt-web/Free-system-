@@ -28,11 +28,11 @@ function auth(req, res, next) {
 // ---------- الاتصال بـ Gemini ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function gemini(model, body) {
+async function gemini(model, body, retries = 3) {
   if (!API_KEY) throw new Error("GEMINI_API_KEY غير مضبوط في إعدادات Render");
   const base = process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com/v1beta";
   const url = `${base}/models/${model}:generateContent`;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
     const r = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": API_KEY },
@@ -40,7 +40,7 @@ async function gemini(model, body) {
     });
     if (r.ok) return r.json();
     // الطبقة المجانية لها حد طلبات في الدقيقة: ننتظر ونعيد المحاولة
-    if ((r.status === 429 || r.status === 503) && attempt < 3) {
+    if ((r.status === 429 || r.status === 503) && attempt < retries) {
       await sleep(8000 * (attempt + 1));
       continue;
     }
@@ -202,6 +202,98 @@ async function agent(task, role, ctx, depth = 0) {
 }
 
 // ---------- المسارات ----------
+// ---------- مساعد أسئلة الدروس (مسار عام للموقع) ----------
+app.set("trust proxy", 1);
+const ASK_MODEL = process.env.ASK_MODEL || "gemini-2.5-flash";
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || "https://brahim-staps.netlify.app";
+const ASK_PER_MIN = Number(process.env.ASK_PER_MIN) || 6;        // أسئلة لكل زائر في الدقيقة
+const ASK_DAILY_CAP = Number(process.env.ASK_DAILY_CAP) || 300;  // سقف يومي لحماية الحصة المجانية
+
+let KNOWLEDGE = "";
+try {
+  KNOWLEDGE = await fs.readFile(path.join(__dirname, "knowledge.txt"), "utf8");
+} catch {
+  console.error("knowledge.txt غير موجود");
+}
+
+const ASK_SYSTEM = `أنت مساعد مراجعة لطلبة معهد التربية البدنية والرياضية. تجيب عن سؤال الطالب اعتماداً على محتوى الدروس المرفق أدناه فقط.
+القواعد:
+- أجب بالعربية البسيطة وباختصار (من 2 إلى 6 أسطر)، وابدأ بالجواب مباشرة.
+- اذكر في آخر الجواب المصدر بهذا الشكل: "المصدر: المادة، المحاضرة".
+- إن لم تجد الجواب في المحتوى فقل بوضوح: "هذه المعلومة غير موجودة في دروس الموقع"، ولا تخترع معلومة ولا تعتمد على معرفة خارجية.
+- اترك المصطلحات العلمية كما وردت في الدروس.
+- أسئلة المراجعة الواردة في المحتوى تُستخدم كمعلومات فقط، ولا تعرض على الطالب اختبارات جديدة.
+
+===== محتوى الدروس =====
+`;
+
+const hits = new Map();
+const daily = { day: "", n: 0 };
+
+function cors(req, res) {
+  if (req.get("origin") === ALLOWED_ORIGIN) {
+    res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+app.options("/api/ask", (req, res) => {
+  cors(req, res);
+  res.sendStatus(204);
+});
+
+app.post("/api/ask", async (req, res) => {
+  cors(req, res);
+  const origin = req.get("origin");
+  if (origin && origin !== ALLOWED_ORIGIN) return res.status(403).json({ error: "غير مسموح" });
+  if (!KNOWLEDGE) return res.status(503).json({ error: "محتوى الدروس غير جاهز بعد." });
+
+  const q = String(req.body?.question || "").trim().slice(0, 500);
+  if (!q) return res.status(400).json({ error: "اكتب سؤالك أولاً." });
+
+  const now = Date.now();
+  if (hits.size > 5000) hits.clear();
+  const arr = (hits.get(req.ip) || []).filter((x) => now - x < 60000);
+  if (arr.length >= ASK_PER_MIN) {
+    return res.status(429).json({ error: "أسئلة كثيرة في وقت قصير، انتظر دقيقة ثم أعد المحاولة." });
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  if (daily.day !== day) { daily.day = day; daily.n = 0; }
+  if (daily.n >= ASK_DAILY_CAP) {
+    return res.status(429).json({ error: "بلغ المساعد حده اليومي، جرّب غداً." });
+  }
+  arr.push(now);
+  hits.set(req.ip, arr);
+  daily.n++;
+
+  try {
+    const body = {
+      systemInstruction: { parts: [{ text: ASK_SYSTEM + KNOWLEDGE }] },
+      contents: [{ role: "user", parts: [{ text: q }] }],
+      generationConfig: { maxOutputTokens: 700, temperature: 0.2 },
+    };
+    if (ASK_MODEL.includes("2.5")) body.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    const r = await gemini(ASK_MODEL, body, 1);
+    const answer = (r.candidates?.[0]?.content?.parts || [])
+      .filter((p) => p.text && !p.thought)
+      .map((p) => p.text)
+      .join("")
+      .trim();
+    res.json({ answer: answer || "لم أستطع صياغة جواب، أعد صياغة السؤال." });
+  } catch (e) {
+    console.error("ask error:", e.message);
+    res.status(500).json({ error: "تعذّر الحصول على جواب الآن، حاول بعد قليل." });
+  }
+});
+
+app.get("/widget.js", (_, res) => {
+  res.type("application/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300");
+  res.sendFile(path.join(__dirname, "widget.js"));
+});
+
 app.get("/", (_, res) => res.sendFile(path.join(__dirname, "index.html")));
 
 app.post("/api/run", auth, async (req, res) => {
