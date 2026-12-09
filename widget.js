@@ -117,4 +117,43 @@
 
   go.onclick = function () { ask(); };
   inp.addEventListener("keydown", function (e) { if (e.key === "Enter") ask(); });
+
+  /* ===== التواصل مع صاحب الموقع ===== */
+  var LINKS = [
+    { name: "فيسبوك", url: "https://www.facebook.com/share/1JQ9JgMiBZ/", cls: "aw-fb" },
+    { name: "إنستغرام", url: "https://www.instagram.com/x_.brahim_bn._x", cls: "aw-ig" }
+  ];
+
+  css.textContent +=
+    ".aw-contact{position:fixed;bottom:68px;left:16px;z-index:9999;background:var(--surface,#fff);color:var(--ink,#16241c);border:1px solid var(--line,#d8e0d9);border-radius:999px;padding:9px 14px;font:700 14px var(--font,system-ui,sans-serif);box-shadow:0 4px 14px rgba(0,0,0,.18);cursor:pointer}" +
+    ".aw-cpanel{position:fixed;bottom:112px;left:16px;z-index:9999;width:230px;background:var(--surface,#fff);color:var(--ink,#16241c);border:1px solid var(--line,#d8e0d9);border-radius:16px;box-shadow:0 8px 32px rgba(0,0,0,.28);padding:12px;display:none;flex-direction:column;gap:10px;font:15px/1.6 var(--font,system-ui,sans-serif);direction:rtl}" +
+    ".aw-cpanel.open{display:flex}" +
+    ".aw-ctitle{font-weight:800;text-align:center}" +
+    ".aw-link{display:block;text-align:center;text-decoration:none;color:#fff;border-radius:10px;padding:10px;font-weight:700}" +
+    ".aw-fb{background:#1877f2}" +
+    ".aw-ig{background:linear-gradient(45deg,#f09433,#dc2743 55%,#bc1888)}";
+
+  var cbtn = el("button", "aw-contact", "👤 تواصل مع صاحب الموقع");
+  var cpanel = el("div", "aw-cpanel");
+  cpanel.appendChild(el("div", "aw-ctitle", "تواصل مع صاحب الموقع"));
+  LINKS.forEach(function (l) {
+    var a = el("a", "aw-link " + l.cls, l.name);
+    a.href = l.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    cpanel.appendChild(a);
+  });
+  document.body.appendChild(cpanel);
+  document.body.appendChild(cbtn);
+
+  function syncContact() {
+    var assistantOpen = panel.classList.contains("open");
+    cbtn.style.display = assistantOpen ? "none" : "";
+    if (assistantOpen) cpanel.classList.remove("open");
+  }
+  cbtn.onclick = function () { cpanel.classList.toggle("open"); };
+  document.addEventListener("click", function (e) {
+    if (!cpanel.contains(e.target) && e.target !== cbtn) cpanel.classList.remove("open");
+    setTimeout(syncContact, 0);
+  });
 })();
