@@ -1,5 +1,4 @@
 import express from "express";
-import Anthropic from "@anthropic-ai/sdk";
 import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -9,11 +8,12 @@ const WS = path.join(__dirname, "workspace");
 await fs.mkdir(WS, { recursive: true });
 
 // الإعدادات (من متغيرات البيئة)
-const MODEL = process.env.MODEL || "claude-sonnet-5-5";
-const MAX_STEPS = Number(process.env.MAX_STEPS) || 15;        // أقصى خطوات لكل وكيل
-const MAX_TOKENS_TOTAL = Number(process.env.MAX_TOKENS_TOTAL) || 200000; // ميزانية كل مهمة
+const API_KEY = process.env.GEMINI_API_KEY;
+const MODEL = process.env.MODEL || "gemini-3.5-flash";              // عقل الوكيل
+const SEARCH_MODEL = process.env.SEARCH_MODEL || "gemini-2.5-flash"; // نموذج البحث (يدعم بحث Google مجاناً)
+const MAX_STEPS = Number(process.env.MAX_STEPS) || 12;               // أقصى خطوات لكل وكيل
+const MAX_TOKENS_TOTAL = Number(process.env.MAX_TOKENS_TOTAL) || 300000; // ميزانية كل مهمة
 
-const client = new Anthropic(); // يقرأ ANTHROPIC_API_KEY تلقائياً
 const app = express();
 app.use(express.json());
 
@@ -25,15 +25,47 @@ function auth(req, res, next) {
   next();
 }
 
+// ---------- الاتصال بـ Gemini ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function gemini(model, body) {
+  if (!API_KEY) throw new Error("GEMINI_API_KEY غير مضبوط في إعدادات Render");
+  const base = process.env.GEMINI_BASE || "https://generativelanguage.googleapis.com/v1beta";
+  const url = `${base}/models/${model}:generateContent`;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": API_KEY },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) return r.json();
+    // الطبقة المجانية لها حد طلبات في الدقيقة: ننتظر ونعيد المحاولة
+    if ((r.status === 429 || r.status === 503) && attempt < 3) {
+      await sleep(8000 * (attempt + 1));
+      continue;
+    }
+    const t = await r.text();
+    throw new Error(`Gemini ${r.status}: ${t.slice(0, 300)}`);
+  }
+}
+
 // ---------- الأدوات ----------
 const safe = (n) => path.join(WS, path.basename(String(n)));
 
-const baseTools = [
-  { type: "web_search_20250305", name: "web_search", max_uses: 5 },
+const baseDecls = [
+  {
+    name: "web_search",
+    description: "Search the web (Google) for current facts. Returns a summary with source links.",
+    parameters: {
+      type: "object",
+      properties: { query: { type: "string", description: "What to search for" } },
+      required: ["query"],
+    },
+  },
   {
     name: "write_file",
     description: "Save a text file (report, notes, data, code) in the workspace.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { name: { type: "string" }, content: { type: "string" } },
       required: ["name", "content"],
@@ -42,7 +74,7 @@ const baseTools = [
   {
     name: "read_file",
     description: "Read a text file from the workspace.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { name: { type: "string" } },
       required: ["name"],
@@ -51,15 +83,18 @@ const baseTools = [
   {
     name: "list_files",
     description: "List files in the workspace.",
-    input_schema: { type: "object", properties: {} },
+    parameters: {
+      type: "object",
+      properties: { note: { type: "string", description: "optional, ignored" } },
+    },
   },
 ];
 
-const delegateTool = {
+const delegateDecl = {
   name: "delegate",
   description:
-    "Create a temporary specialist sub-agent with a role you define, give it ONE focused task, and get its result back. Use for research, writing, analysis, review, etc.",
-  input_schema: {
+    "Create a temporary specialist sub-agent with a role you define, give it ONE focused task with all needed context, and get its result back.",
+  parameters: {
     type: "object",
     properties: {
       role: { type: "string", description: "Who the specialist is" },
@@ -69,20 +104,37 @@ const delegateTool = {
   },
 };
 
-async function runTool(name, input, ctx, depth) {
+async function webSearch(query, ctx) {
+  const r = await gemini(SEARCH_MODEL, {
+    contents: [{ role: "user", parts: [{ text: query }] }],
+    tools: [{ google_search: {} }],
+    generationConfig: { maxOutputTokens: 2048 },
+  });
+  ctx.used += r.usageMetadata?.totalTokenCount || 0;
+  const cand = r.candidates?.[0];
+  const text = (cand?.content?.parts || []).map((p) => p.text || "").join("").trim();
+  const links = (cand?.groundingMetadata?.groundingChunks || [])
+    .map((c) => c.web && `${c.web.title || ""} - ${c.web.uri}`)
+    .filter(Boolean)
+    .slice(0, 6);
+  return (text || "no results") + (links.length ? "\n\nSources:\n" + links.join("\n") : "");
+}
+
+async function runTool(name, args, ctx, depth) {
   try {
+    if (name === "web_search") return await webSearch(String(args.query || ""), ctx);
     if (name === "write_file") {
-      await fs.writeFile(safe(input.name), String(input.content));
-      return "saved " + path.basename(input.name);
+      await fs.writeFile(safe(args.name), String(args.content));
+      return "saved " + path.basename(String(args.name));
     }
     if (name === "read_file") {
-      return (await fs.readFile(safe(input.name), "utf8")).slice(0, 20000);
+      return (await fs.readFile(safe(args.name), "utf8")).slice(0, 20000);
     }
     if (name === "list_files") {
       return (await fs.readdir(WS)).join("\n") || "(empty)";
     }
     if (name === "delegate") {
-      return await agent(input.task, input.role, ctx, depth + 1);
+      return await agent(String(args.task || ""), String(args.role || ""), ctx, depth + 1);
     }
     return "unknown tool";
   } catch (e) {
@@ -104,53 +156,47 @@ async function agent(task, role, ctx, depth = 0) {
     depth === 0
       ? MAIN_SYSTEM
       : `You are a temporary specialist: ${role}. Do only the task given, using your tools if needed, then reply with the result. Reply in the language of the task.`;
-  const tools = depth === 0 ? [...baseTools, delegateTool] : baseTools;
-  const messages = [{ role: "user", content: task }];
+  const decls = depth === 0 ? [...baseDecls, delegateDecl] : baseDecls;
+  const contents = [{ role: "user", parts: [{ text: task }] }];
 
   for (let step = 0; step < MAX_STEPS; step++) {
     if (ctx.used > MAX_TOKENS_TOTAL) return "تم الإيقاف: تجاوزت ميزانية الرموز المسموحة.";
 
-    const r = await client.messages.create({
-      model: MODEL,
-      max_tokens: 4096,
-      system,
-      tools,
-      messages,
+    const r = await gemini(MODEL, {
+      systemInstruction: { parts: [{ text: system }] },
+      contents,
+      tools: [{ functionDeclarations: decls }],
+      generationConfig: { maxOutputTokens: 4096 },
     });
-    ctx.used += (r.usage?.input_tokens || 0) + (r.usage?.output_tokens || 0);
-    messages.push({ role: "assistant", content: r.content });
+    ctx.used += r.usageMetadata?.totalTokenCount || 0;
 
-    const text = r.content
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("\n")
-      .trim();
+    const cand = r.candidates?.[0];
+    const parts = cand?.content?.parts || [];
+    const text = parts.filter((p) => p.text && !p.thought).map((p) => p.text).join("").trim();
+    const calls = parts.filter((p) => p.functionCall);
 
-    if (r.stop_reason === "end_turn") return text;
+    if (!calls.length) {
+      if (text) return text;
+      if (cand?.finishReason && cand.finishReason !== "STOP") {
+        return "انتهى بدون نتيجة (" + cand.finishReason + ")";
+      }
+      return "انتهى بدون نتيجة";
+    }
 
-    // أحداث العرض للمستخدم
+    // نعيد محتوى النموذج كما هو (يحتوي توقيعات التفكير المطلوبة)
+    contents.push(cand.content);
     if (text) ctx.send({ type: "thought", depth, text });
-    for (const b of r.content) {
-      if (b.type === "server_tool_use") {
-        ctx.send({ type: "tool", depth, name: b.name, input: b.input });
-      }
+
+    const responses = [];
+    for (const p of calls) {
+      const fc = p.functionCall;
+      ctx.send({ type: "tool", depth, name: fc.name, input: fc.args || {} });
+      const out = await runTool(fc.name, fc.args || {}, ctx, depth);
+      const fr = { name: fc.name, response: { result: String(out) } };
+      if (fc.id) fr.id = fc.id;
+      responses.push({ functionResponse: fr });
     }
-
-    if (r.stop_reason === "pause_turn") continue; // أداة الخادم تحتاج استكمالاً
-
-    if (r.stop_reason === "tool_use") {
-      const results = [];
-      for (const b of r.content) {
-        if (b.type !== "tool_use") continue;
-        ctx.send({ type: "tool", depth, name: b.name, input: b.input });
-        const out = await runTool(b.name, b.input, ctx, depth);
-        results.push({ type: "tool_result", tool_use_id: b.id, content: String(out) });
-      }
-      messages.push({ role: "user", content: results });
-      continue;
-    }
-
-    return text || "انتهى بدون نتيجة (" + r.stop_reason + ")";
+    contents.push({ role: "user", parts: responses });
   }
   return "تم الإيقاف: تجاوز الحد الأقصى للخطوات.";
 }
