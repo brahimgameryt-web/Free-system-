@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الوكيل المستقل</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --text:#e6edf3; --muted:#8b98a5; --accent:#3b82f6; --line:#2a333d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background:var(--bg); color:var(--text); padding:16px; max-width:720px; margin-inline:auto; }
+  h1 { font-size:20px; margin:4px 0 14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px; }
+  input, textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+  textarea { min-height:110px; resize:vertical; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:11px 16px; font:inherit; cursor:pointer; width:100%; margin-top:8px; }
+  button:disabled { opacity:.5; }
+  button.sec { background:var(--line); color:var(--text); width:auto; padding:6px 10px; margin:0; font-size:13px; }
+  .log div { padding:6px 0; border-bottom:1px solid var(--line); font-size:14px; white-space:pre-wrap; }
+  .log .tool { color:var(--accent); }
+  .log .thought { color:var(--muted); }
+  .sub { margin-inline-start:16px; }
+  #final { white-space:pre-wrap; line-height:1.7; }
+  .muted { color:var(--muted); font-size:13px; }
+  .files button { margin:4px 0 4px 6px; }
+</style>
+</head>
+<body>
+<h1>🤖 الوكيل المستقل</h1>
+
+<div class="card">
+  <input id="pw" type="password" placeholder="كلمة المرور">
+</div>
+
+<div class="card">
+  <textarea id="task" placeholder="اكتب أمرك: بحث، تقرير، تحليل، أي مهمة..."></textarea>
+  <button id="run">تنفيذ</button>
+</div>
+
+<div class="card" id="logCard" hidden>
+  <div class="muted">سير العمل</div>
+  <div class="log" id="log"></div>
+</div>
+
+<div class="card" id="finalCard" hidden>
+  <div class="muted">النتيجة <button class="sec" id="copy">نسخ</button></div>
+  <div id="final"></div>
+  <div class="muted" id="meta"></div>
+</div>
+
+<div class="card">
+  <div class="muted">الملفات المحفوظة <button class="sec" id="refresh">تحديث</button></div>
+  <div class="files" id="files"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+try { $("pw").value = localStorage.getItem("pw") || ""; } catch {}
+
+const headers = () => ({ "Content-Type": "application/json", "x-password": $("pw").value });
+function add(cls, text, depth) {
+  const d = document.createElement("div");
+  d.className = cls + (depth ? " sub" : "");
+  d.textContent = text;
+  $("log").appendChild(d);
+  d.scrollIntoView({ block: "nearest" });
+}
+function handle(ev) {
+  if (ev.type === "thought") add("thought", "💭 " + ev.text, ev.depth);
+  else if (ev.type === "tool") {
+    const label = ev.name === "web_search" ? "🔎 بحث: " + (ev.input.query || "")
+      : ev.name === "delegate" ? "👥 وكيل فرعي: " + (ev.input.role || "")
+      : ev.name === "write_file" ? "💾 حفظ: " + (ev.input.name || "")
+      : "🔧 " + ev.name;
+    add("tool", label, ev.depth);
+  } else if (ev.type === "final") {
+    $("finalCard").hidden = false;
+    $("final").textContent = ev.text;
+    $("meta").textContent = "الرموز المستهلكة: " + ev.tokens;
+    loadFiles();
+  } else if (ev.type === "error") add("tool", "⚠️ " + ev.text);
+}
+
+$("run").onclick = async () => {
+  const task = $("task").value.trim();
+  if (!task) return;
+  try { localStorage.setItem("pw", $("pw").value); } catch {}
+  $("log").textContent = ""; $("finalCard").hidden = true; $("logCard").hidden = false;
+  $("run").disabled = true; $("run").textContent = "جارٍ العمل...";
+  try {
+    const res = await fetch("/api/run", { method: "POST", headers: headers(), body: JSON.stringify({ task }) });
+    if (res.status === 401) { add("tool", "⚠️ كلمة المرور خاطئة"); return; }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (line.trim()) handle(JSON.parse(line));
+      }
+    }
+  } catch (e) { add("tool", "⚠️ " + e.message); }
+  finally { $("run").disabled = false; $("run").textContent = "تنفيذ"; }
+};
+
+$("copy").onclick = () => navigator.clipboard && navigator.clipboard.writeText($("final").textContent);
+
+async function loadFiles() {
+  try {
+    const r = await fetch("/api/files", { headers: headers() });
+    if (!r.ok) return;
+    const list = await r.json();
+    $("files").textContent = list.length ? "" : "لا توجد ملفات";
+    list.forEach((n) => {
+      const b = document.createElement("button");
+      b.className = "sec"; b.textContent = "⬇ " + n;
+      b.onclick = async () => {
+        const t = await (await fetch("/api/file/" + encodeURIComponent(n), { headers: headers() })).text();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([t], { type: "text/plain;charset=utf-8" }));
+        a.download = n; a.click();
+      };
+      $("files").appendChild(b);
+    });
+  } catch {}
+}
+$("refresh").onclick = loadFiles;
+</script>
+</body>
+</html>
